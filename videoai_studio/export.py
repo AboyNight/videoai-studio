@@ -110,6 +110,8 @@ def build_graph(src_info: dict, timeline_dict: dict, preset: str,
 
     text_clips = sorted((c for c in timeline_dict.get("clips", [])
                          if c.get("kind") == "text"), key=lambda c: c["start"])
+    import os
+    fontfile = os.environ.get("VIDEOAI_FONTFILE")
     for k, tc in enumerate(text_clips):
         txt = (tc.get("src") or "").split(":", 1)[-1]
         if not txt.strip():
@@ -117,9 +119,13 @@ def build_graph(src_info: dict, timeline_dict: dict, preset: str,
         st = max(0.0, float(tc["start"]))
         en = st + max(0.3, float(tc["src_out"]) - float(tc["src_in"]))
         out_lbl = f"[vtx{k}]"
-        fc.append(f"{vlabel}drawtext=text='{_dt_escape(txt)}':fontsize={p['h'] // 17}:"
-                  f"fontcolor=white:borderw=max(1\\,{p['h'] // 360}):bordercolor=black:"
-                  f"x=(w-text_w)/2:y=h*0.10:enable='between(t,{st:.2f},{en:.2f})'{out_lbl}")
+        bw = max(1, p["h"] // 360)
+        font_opt = (f"fontfile='{fontfile}':" if fontfile and Path(fontfile).exists()
+                    else "")
+        fc.append(f"{vlabel}drawtext={font_opt}text='{_dt_escape(txt)}':"
+                  f"fontsize={p['h'] // 17}:fontcolor=white:borderw={bw}:"
+                  f"bordercolor=black:x=(w-text_w)/2:y=h*0.10:"
+                  f"enable='between(t,{st:.2f},{en:.2f})'{out_lbl}")
         vlabel = out_lbl
 
     # sortie vidéo : échelle finale + pad (le fps est appliqué via -r en sortie)

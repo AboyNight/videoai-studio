@@ -92,21 +92,48 @@ def keep_ranges(chunks: list[dict], duration: float,
     return [r for r in ranges if r["end"] - r["start"] > 0.25]
 
 
+def shorten_ranges(ranges: list[dict[str, float]], energy_fn: Any,
+                   target: float) -> list[dict[str, float]]:
+    """Version resserrée : retire les plages les moins énergétiques jusqu'à
+    atteindre la durée cible. La première plage (l'accroche) est conservée."""
+    total = sum(r["end"] - r["start"] for r in ranges)
+    if total <= target or len(ranges) <= 1:
+        return list(ranges)
+    scored = []
+    for i, r in enumerate(ranges):
+        energy = energy_fn((r["start"] + r["end"]) / 2) if energy_fn else -30.0
+        scored.append((energy, i, r))
+    keep = [r for r in ranges]
+    drop_candidates = sorted(scored, key=lambda s: s[0])[1:]
+    for energy, i, r in drop_candidates:
+        if total <= target:
+            break
+        total -= r["end"] - r["start"]
+        keep.remove(r)
+    return keep
+
+
 def auto_edit(src: str, duration: float, fps: float, width: int, height: int,
               transcription: dict[str, Any] | None,
               speech_regions: list[dict[str, float]],
               energy_fn: Any, scenes: list[dict[str, float]],
               template: dict[str, Any],
-              cfg: dict[str, Any] | None = None) -> tuple[Timeline, dict]:
-    """Construit la timeline montée + statistiques de l'analyse."""
+              cfg: dict[str, Any] | None = None,
+              ranges: list[dict[str, float]] | None = None) -> tuple[Timeline, dict]:
+    """Construit la timeline montée + statistiques de l'analyse.
+
+    ``ranges`` permet d'imposer des plages pré-calculées (ex. version
+    raccourcie par l'assistant) au lieu de relancer keep_ranges.
+    """
     cfg = cfg or {}
     pacing = template.get("pacing", {})
-    ranges = keep_ranges(
-        speech_chunks(transcription, speech_regions, duration), duration,
-        remove_fillers=cfg.get("remove_fillers", True),
-        fillers=cfg.get("fillers", FILLERS_FR_EN),
-        pacing_strength=float(pacing.get("strength", 0.6)),
-        energy_fn=energy_fn)
+    if ranges is None:
+        ranges = keep_ranges(
+            speech_chunks(transcription, speech_regions, duration), duration,
+            remove_fillers=cfg.get("remove_fillers", True),
+            fillers=cfg.get("fillers", FILLERS_FR_EN),
+            pacing_strength=float(pacing.get("strength", 0.6)),
+            energy_fn=energy_fn)
 
     tl = Timeline(fps=fps, width=width, height=height)
     zooms_cfg = template.get("zooms", {})
@@ -155,7 +182,7 @@ def auto_edit(src: str, duration: float, fps: float, width: int, height: int,
                         kind="text", label="Chapitre"))
             stats["texts"] += 1
 
-    if transcription and ranges:
+    if transcription and ranges and (transcription.get("segments") or []):
         first_text = (transcription["segments"][0].get("text") or "")[:60]
         if first_text:
             tl.add(Clip(id=_uid(), track_id="t1", src=f"text:{first_text}",

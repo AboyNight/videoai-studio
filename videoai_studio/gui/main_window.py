@@ -3,22 +3,27 @@
 Tout le traitement IA lourd tourne en arrière-plan (threads) : l'interface
 reste réactive. Fonctions câblées réellement : import, analyse + montage
 automatique, shorts, sous-titres, export, sauvegarde/ouverture de projet,
-autosave, undo/redo, coupe, suppression, export SRT/VTT/ASS.
+autosave, undo/redo, coupe, suppression, export SRT/VTT/ASS, et l'assistant
+IA local : on écrit une instruction (ex. « rends cette vidéo plus dynamique »)
+et il applique les modifications à la timeline.
 """
 from __future__ import annotations
 
+import ast
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel,
-                               QListWidget, QListWidgetItem, QMainWindow,
-                               QMessageBox, QProgressBar, QPushButton,
-                               QSplitter, QStatusBar, QVBoxLayout, QWidget)
+                               QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMessageBox, QProgressBar,
+                               QPushButton, QSplitter, QStatusBar, QTextEdit,
+                               QVBoxLayout, QWidget)
 
+from ..assistant import Assistant
 from ..config import Config, setup_logging
 from ..ffmpeg_tools import probe_summary
 from ..hw import detect
@@ -26,7 +31,7 @@ from ..pipeline import Studio
 from ..project import Project
 from ..subtitles import export_files, style_names
 from ..templates import ensure_defaults
-from ..timeline import Clip, Timeline, _uid
+from ..timeline import Clip, Effect, Timeline, _uid
 from .timeline_widget import TimelinePanel, TimelineWidget
 
 log = logging.getLogger(__name__)
@@ -64,12 +69,16 @@ class MainWindow(QMainWindow):
         self.studio = Studio(self.cfg, self.hw,
                              progress=lambda p, m: self.set_progress(p, m))
         self.project = Project(name="Nouveau projet")
+        self.analysis = None          # dernière analyse IA (réutilisée par l'assistant)
+        self._pending_ops: list[str] | None = None
+        self._pending_export_after = False
         self.undo_stack: list[dict] = []
         self.redo_stack: list[dict] = []
         self._worker: Worker | None = None
 
         self._build_ui()
         self._build_menu()
+        self.installEventFilter(self)
         self._autosave = QTimer(self)
         self._autosave.setInterval(self.cfg.load().get("autosave_sec", 45) * 1000)
         self._autosave.timeout.connect(self._do_autosave)
@@ -111,6 +120,19 @@ class MainWindow(QMainWindow):
         btn_export_subs = QPushButton("Exporter SRT / VTT / ASS")
         btn_export_subs.clicked.connect(self.export_subtitle_files)
         lv.addWidget(btn_export_subs)
+
+        lv.addWidget(QLabel("Assistant IA — instructions en texte"))
+        self.assistant_input = QLineEdit()
+        self.assistant_input.setPlaceholderText(
+            "Ex. : rends cette vidéo plus dynamique, ajoute des sous-titres style gaming")
+        self.assistant_input.returnPressed.connect(self._assistant_submit)
+        lv.addWidget(self.assistant_input)
+        self.assistant_log = QTextEdit()
+        self.assistant_log.setReadOnly(True)
+        self.assistant_log.setMaximumHeight(140)
+        self.assistant_log.setPlaceholderText(
+            "L'assistant répond ici et modifie directement la timeline.")
+        lv.addWidget(self.assistant_log)
         split.addWidget(left)
 
         center = QWidget()
@@ -122,12 +144,14 @@ class MainWindow(QMainWindow):
         self.player.setVideoOutput(self.video)
         cv.addWidget(self.video, 1)
         pbar = QHBoxLayout()
-        self.btn_play = QPushButton("Lecture / Pause")
+        self.btn_play = QPushButton("▶ Lecture (Espace)")
         self.btn_play.clicked.connect(self.toggle_play)
         pbar.addWidget(self.btn_play)
         self.lbl_pos = QLabel("00:00")
         pbar.addWidget(self.lbl_pos)
         cv.addLayout(pbar)
+        self.player.errorOccurred.connect(self._player_error)
+        self.player.positionChanged.connect(self._on_position)
         split.addWidget(center)
 
         right = QWidget()
@@ -244,6 +268,17 @@ class MainWindow(QMainWindow):
 
     def _autoedit_done(self, result) -> None:
         an, tl, stats = result
+        self.analysis = an
+        vclips = tl.clips_on("v1")
+        if not vclips:
+            self.set_progress(0.0, "Montage auto : rien à monter")
+            QMessageBox.warning(
+                self, "Montage auto",
+                "Aucune parole n'a été détectée dans cette vidéo : le montage "
+                "automatique n'a rien à couper.\n\nVérifiez que la piste audio "
+                "n'est pas muette, ou ajustez le seuil de silence dans les "
+                "réglages. La timeline actuelle est conservée.")
+            return
         self._push_undo()
         self.project.timeline = tl
         self.project.template = self.tpl_box.currentData()
@@ -266,17 +301,18 @@ class MainWindow(QMainWindow):
         self._start(self._shorts_job, src, out_dir, on_done=self._shorts_done)
 
     def _shorts_job(self, src, out_dir, progress=None):
-        an = self.studio.analyze(src)
+        an = self.analysis or self.studio.analyze(src)
         plans = self.studio.make_shorts(an, count=5)
         results = []
         for i, plan in enumerate(plans, 1):
             progress(i / max(1, len(plans)), f"Export Short {i}/{len(plans)}")
             results.append(self.studio.export_short(
                 an, plan, str(Path(out_dir) / f"short_{i}.mp4")))
-        return plans, results, out_dir
+        return an, plans, results, out_dir
 
     def _shorts_done(self, result) -> None:
-        plans, results, out_dir = result
+        an, plans, results, out_dir = result
+        self.analysis = an
         ok = sum(1 for r in results if r.get("ok"))
         QMessageBox.information(
             self, "Shorts",
@@ -292,6 +328,7 @@ class MainWindow(QMainWindow):
         self._start(self.studio.analyze, src, on_done=self._subs_done)
 
     def _subs_done(self, an) -> None:
+        self.analysis = an
         self.project.subtitles = an.sentences or []
         self.project.subtitle_style = self.style_box.currentText()
         self.set_progress(1.0, f"Transcription : {len(self.project.subtitles)} phrases "
@@ -340,6 +377,136 @@ class MainWindow(QMainWindow):
         else:
             self.set_progress(0.0, "Export échoué")
             QMessageBox.critical(self, "Export", res.get("error", "erreur inconnue"))
+
+    # -------------------------------------------------- assistant IA local
+    def _assistant_submit(self) -> None:
+        text = self.assistant_input.text().strip()
+        if not text:
+            return
+        if not self.project.media:
+            self._assistant_reply(text, "Importez d'abord une vidéo, puis redonnez "
+                                        "votre instruction.")
+            return
+        self.assistant_log.append(f"<b style='color:#7ec8ff'>Vous :</b> {text}")
+        self.assistant_input.clear()
+        asst = Assistant(self.cfg.root, has_media=bool(self.project.media))
+        result = asst.execute(text, {
+            "project": self.project,
+            "analysis": self.analysis,
+            "selected_clip": self.twidget.selected(),
+            "playhead": self.twidget.playhead,
+        })
+        self._assistant_reply(text, result.message)
+        if not result.ok:
+            return
+        if result.needs_analysis and self.analysis is None:
+            self._pending_ops = result.ops
+            self._pending_export_after = result.export_after
+            self.set_progress(0.02, "Assistant IA : analyse de la vidéo (transcription, "
+                                    "énergie, scènes)...")
+            self._start(self.studio.analyze, self.project.media[0].path,
+                        on_done=self._assistant_analysis_done)
+            return
+        self._apply_assistant_ops(result.ops, result.export_after)
+
+    def _assistant_analysis_done(self, an) -> None:
+        self.analysis = an
+        self.project.subtitles = an.sentences or self.project.subtitles
+        ops, export_after = self._pending_ops, self._pending_export_after
+        self._pending_ops, self._pending_export_after = None, False
+        self.set_progress(1.0, "Analyse terminée — application des modifications "
+                          "demandées à l'assistant...")
+        if ops:
+            self._apply_assistant_ops(ops, export_after)
+
+    def _assistant_reply(self, cmd: str, msg: str) -> None:
+        self.assistant_log.append(f"<b style='color:#8fd18f'>Assistant :</b> "
+                                  f"{msg.replace(chr(10), '<br>')}")
+        sb = self.assistant_log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _apply_assistant_ops(self, ops: list[str], export_after: bool) -> None:
+        src = self.project.media[0].path if self.project.media else None
+        for op in ops:
+            name, _, spec = op.partition(":")
+            if name == "automontage":
+                tpl = ast.literal_eval(spec) if spec.startswith("{") else spec
+                self.set_progress(0.02, "Assistant IA : montage automatique...")
+                self._start(self._autoedit_job, src, tpl, on_done=self._autoedit_done)
+            elif name == "subtitles":
+                idx = self.style_box.findText(spec)
+                if idx >= 0:
+                    self.style_box.setCurrentIndex(idx)
+                if self.analysis is not None and self.analysis.sentences:
+                    self.project.subtitles = self.analysis.sentences
+                    self.project.subtitle_style = spec
+                    self.set_progress(1.0, f"Sous-titres prêts (style {spec}) — "
+                                      "exportez en SRT/VTT/ASS ou exportez la vidéo "
+                                      "(sous-titres incrustés).")
+                else:
+                    self.set_progress(0.05, "Assistant IA : transcription IA...")
+                    self._start(self.studio.analyze, src, on_done=self._subs_done)
+            elif name in ("highlight", "zoom"):
+                self._assistant_zoom(only_highlight=(name == "highlight"))
+            elif name == "split":
+                n = self.twidget.split_at_playhead()
+                if n:
+                    self._push_undo()
+                self._assistant_reply("", f"{n} coupe(s) effectuée(s) au curseur.")
+            elif name == "delete":
+                if self.twidget.delete_selected():
+                    self._push_undo()
+            elif name == "shorten":
+                target = float(spec)
+                self.set_progress(0.02, f"Assistant IA : version resserrée à "
+                                  f"~{target:.0f} s...")
+                self._start(self._shorten_job, src, target,
+                            self.tpl_box.currentData(), on_done=self._autoedit_done)
+            elif name == "shorts":
+                self.run_shorts()
+        if export_after and self.project.timeline.clips:
+            self.run_export()
+
+    def _assistant_zoom(self, only_highlight: bool) -> None:
+        tl = self.project.timeline
+        clip = self.twidget.selected()
+        if clip is None:
+            t = self.twidget.playhead
+            clip = next((c for c in tl.clips_on("v1")
+                         if c.start <= t < c.end), None)
+        if clip is None:
+            self._assistant_reply("", "Sélectionnez un clip sur la timeline (ou "
+                                  "placez le curseur dessus) puis redemandez.")
+            return
+        self._push_undo()
+        clip.effects.append(Effect("zoom", {"amount": 0.18, "dur": 0.9, "dir": "in"}))
+        if only_highlight:
+            tl.add(Clip(id=_uid(), track_id="t1", src="text:Passage clé",
+                        start=clip.start + 0.1, src_in=0.0,
+                        src_out=min(1.8, clip.duration), kind="text",
+                        label="Passage clé"))
+            tl.add(Clip(id=_uid(), track_id="a2", src="sfx:whoosh",
+                        start=max(0.0, clip.start), src_in=0.0, src_out=0.5,
+                        kind="sfx", label="whoosh"))
+        self.twidget.update()
+        self.set_progress(1.0, "Effet appliqué au clip sélectionné.")
+
+    def _shorten_job(self, src, target, tpl_name, progress=None):
+        from .. import autoedit as autoedit_mod
+        from ..audio_analysis import speech_regions
+        an = self.analysis or self.studio.analyze(src)
+        sregions = speech_regions(*an.energy) if len(an.energy[0]) else []
+        chunks = autoedit_mod.speech_chunks(an.transcription, sregions,
+                                            an.info.get("duration", 0.0))
+        ranges = autoedit_mod.keep_ranges(
+            chunks, an.info.get("duration", 0.0),
+            remove_fillers=self.studio.remove_fillers,
+            fillers=self.studio.fillers,
+            pacing_strength=0.6, energy_fn=an.energy_fn())
+        keep = autoedit_mod.shorten_ranges(ranges, an.energy_fn(), target)
+        tl, stats = self.studio.auto_edit(an, tpl_name, ranges=keep)
+        stats["target"] = target
+        return an, tl, stats
 
     # ---------------------------------------------------------- projet
     def new_project(self) -> None:
@@ -410,6 +577,52 @@ class MainWindow(QMainWindow):
 
     def _seek(self, t: float) -> None:
         self.player.setPosition(int(t * 1000))
+
+    def _on_position(self, ms: int) -> None:
+        t = ms / 1000.0
+        self.lbl_pos.setText(f"{int(t // 60):02d}:{int(t % 60):02d}")
+        if self.twidget.timeline:
+            self.twidget.playhead = t
+            self.twidget.update()
+
+    def _player_error(self, err, err_str: str) -> None:
+        native = self.player.errorString() or err_str
+        QMessageBox.warning(
+            self, "Lecture vidéo",
+            "Le lecteur intégré n'a pas pu lire ce fichier.\n\n"
+            f"Détail : {native or 'format non supporté'}\n\n"
+            "Solutions possibles :\n"
+            "— HEVC/H.265 : installez \u00ab HEVC Video Extensions \u00bb depuis le "
+            "Microsoft Store (ou utilisez du H.264) ;\n"
+            "— la timeline reste utilisable : le montage et l'export FFmpeg "
+            "fonctionnent même si l'aperçu Windows échoue.")
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.KeyPress:
+            fw = self.focusWidget()
+            typing = isinstance(fw, (QLineEdit, QTextEdit))
+            k = event.key()
+            if k == Qt.Key_Space and not typing:
+                self.toggle_play()
+                return True
+            if not typing:
+                if k == Qt.Key_S:
+                    n = self.twidget.split_at_playhead()
+                    if n:
+                        self._push_undo()
+                    return True
+                if k == Qt.Key_Delete:
+                    if self.twidget.delete_selected():
+                        self._push_undo()
+                    return True
+                if event.modifiers() & Qt.ControlModifier:
+                    if k == Qt.Key_Z:
+                        self.undo()
+                        return True
+                    if k == Qt.Key_Y:
+                        self.redo()
+                        return True
+        return super().eventFilter(obj, event)
 
     def set_progress(self, p: float, msg: str) -> None:
         self.progress.setValue(int(p * 100))

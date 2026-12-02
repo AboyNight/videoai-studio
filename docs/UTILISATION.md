@@ -43,9 +43,32 @@ sous-titres, preset d'export. Modifiables directement.
 - Autosave 45 s + récupération après crash.
 - Fichiers originaux **jamais modifiés** (non destructif).
 
-## Raccourcis timeline
+## Assistant IA (instructions en texte)
+Dans le panneau gauche, écrivez une instruction en français : l'assistant local
+(sans Internet, sans API payante) l'applique directement à la timeline.
+
+Exemples :
+- « rends cette vidéo plus dynamique »
+- « supprime les silences et les euh »
+- « ajoute des sous-titres style gaming »
+- « mets ce passage en valeur » (clip sélectionné ou sous le curseur)
+- « raccourcis la vidéo à 60 secondes » (garde les passages les plus énergiques)
+- « génère des shorts » / « exporte »
+
+La première instruction déclenche l'analyse (transcription IA, énergie,
+scènes) ; les suivantes réutilisent l'analyse en cache, sans recalcul.
+
+## Raccourcis clavier
 | Action | Raccourci |
 |---|---|
-| Zoom | Ctrl + molette |
-| Curseur de lecture | Alt + clic / double-clic |
+| Lecture / pause | Espace |
+| Couper au curseur | S |
+| Supprimer le clip sélectionné | Suppr |
+| Annuler / rétablir | Ctrl+Z / Ctrl+Y |
+| Zoom timeline | Ctrl + molette |
+| Curseur de lecture | Alt + clic, double-clic ou clic dans le vide |
 | Trim | tirer le bord du clip |
+| Déplacer un clip | glisser le clip |
+
+Si l'aperçu ne s'affiche pas (ex. HEVC non supporté par Windows), un message
+explique la cause : le montage et l'export FFmpeg restent fonctionnels.

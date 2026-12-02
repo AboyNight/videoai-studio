@@ -109,9 +109,11 @@ class Studio:
         return an
 
     # --- montage auto ------------------------------------------------------
-    def auto_edit(self, an: Analysis, template_name: str = "youtube_dyn") -> tuple:
+    def auto_edit(self, an: Analysis, template_name: str = "youtube_dyn",
+                  ranges: list | None = None) -> tuple:
         from . import templates
-        tpl = templates.get(self.cfg.root, template_name)
+        tpl = template_name if isinstance(template_name, dict) \
+            else templates.get(self.cfg.root, template_name)
         settings = self.cfg.load()
         sregions = speech_regions(*an.energy) if len(an.energy[0]) else []
         tl, stats = autoedit.auto_edit(
@@ -119,7 +121,7 @@ class Studio:
             fps=an.info.get("fps", 30.0), width=an.info.get("width", 1920),
             height=an.info.get("height", 1080), transcription=an.transcription,
             speech_regions=sregions, energy_fn=an.energy_fn(), scenes=an.scenes,
-            template=tpl,
+            template=tpl, ranges=ranges,
             cfg={"remove_fillers": self.remove_fillers, "fillers": self.fillers})
         return tl, stats
 

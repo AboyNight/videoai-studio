@@ -144,6 +144,8 @@ class TimelineWidget(QWidget):
         if hit is None:
             self.selected_id = None
             self.selection_changed.emit("")
+            self.playhead = t
+            self.playhead_moved.emit(t)
         else:
             self.selected_id = hit.id
             self.selection_changed.emit(hit.id)
