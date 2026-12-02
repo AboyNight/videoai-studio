@@ -94,6 +94,7 @@ def setup_logging(cfg: Config) -> Path:
     from datetime import datetime
 
     logs = cfg.logs_dir()
+    logs.mkdir(parents=True, exist_ok=True)
     log_file = logs / f"studio_{datetime.now():%Y%m%d}.log"
     logging.basicConfig(
         level=logging.INFO,
