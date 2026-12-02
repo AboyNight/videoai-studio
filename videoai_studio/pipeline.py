@@ -62,7 +62,9 @@ class Studio:
 
     # --- analyse -----------------------------------------------------------
     def analyze(self, src: str, do_transcribe: bool = True,
-                model: str = "auto") -> Analysis:
+                model: str = "auto", progress: ProgressCb | None = None) -> Analysis:
+        if progress:
+            self.progress = progress
         an = Analysis(src=src)
         self.progress(0.02, "Sonde du média...")
         an.info = probe_summary(src)
@@ -161,7 +163,9 @@ class Studio:
             sfx_dir=str(self.cfg.path("assets", "sfx")), reframe=reframe)
 
     # --- import ------------------------------------------------------------
-    def import_media(self, path: str) -> tuple[Any, str | None]:
+    def import_media(self, path: str, progress: ProgressCb | None = None) -> tuple[Any, str | None]:
+        if progress:
+            self.progress = progress
         item = media.import_media(path)
         proxy = None
         settings = self.cfg.load()
